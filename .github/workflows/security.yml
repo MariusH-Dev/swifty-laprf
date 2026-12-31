@@ -1,0 +1,65 @@
+name: Repository protection
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  ownership:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the owner of all paths
+        run: |
+          test -f .github/CODEOWNERS
+          test ! -L .github/CODEOWNERS
+          printf '%s\n' '* @MariusH-Dev' | diff -u - .github/CODEOWNERS
+
+  secrets-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan full Git history with Gitleaks
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --check
+          tar -xzf gitleaks.tar.gz gitleaks
+          printf '[extend]\nuseDefault = true\n' > defaults.toml
+          ./gitleaks git --config defaults.toml --log-opts="--all --diff-merges=first-parent" \
+            --redact --ignore-gitleaks-allow "$GITHUB_WORKSPACE"
+
+  gate:
+    name: gate
+    if: always()
+    needs: ["ownership", "secrets-scan"]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Require explicit success from every expected job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          results = json.loads(os.environ["RESULTS"])
+          expected = set(["ownership", "secrets-scan"])
+          if set(results) != expected:
+              raise SystemExit("Unexpected job list")
+          failed = [name for name in sorted(expected) if results[name].get("result") != "success"]
+          if failed:
+              raise SystemExit("Missing success from " + ", ".join(failed))
+          PY
